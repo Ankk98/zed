@@ -1104,6 +1104,8 @@ impl RulesLibrary {
                                     stop: Vec::new(),
                                     temperature: None,
                                     thinking_allowed: true,
+                                    reasoning_effort: None,
+                                    previous_response_id: None,
                                 },
                                 cx,
                             )

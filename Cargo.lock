@@ -368,6 +368,7 @@ dependencies = [
  "language_model",
  "language_models",
  "languages",
+ "lmstudio",
  "log",
  "lsp",
  "markdown",

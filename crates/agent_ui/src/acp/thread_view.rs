@@ -33,6 +33,7 @@ use gpui::{
 use language::Buffer;
 
 use language_model::LanguageModelRegistry;
+use lmstudio::responses;
 use markdown::{HeadingLevelStyles, Markdown, MarkdownElement, MarkdownStyle};
 use project::{AgentServerStore, ExternalAgentServerName, Project, ProjectEntryId};
 use prompt_store::{PromptId, PromptStore};
@@ -47,7 +48,7 @@ use terminal_view::terminal_panel::TerminalPanel;
 use text::Anchor;
 use theme::{AgentFontSize, ThemeSettings};
 use ui::{
-    Callout, CommonAnimationExt, ContextMenu, ContextMenuEntry, Disclosure, Divider, DividerColor,
+    ButtonLike, Callout, CommonAnimationExt, ContextMenu, ContextMenuEntry, Disclosure, Divider, DividerColor,
     ElevationIndex, KeyBinding, PopoverMenuHandle, SpinnerLabel, TintColor, Tooltip, WithScrollbar,
     prelude::*, right_click_menu,
 };
@@ -4418,6 +4419,7 @@ impl AcpThreadView {
                             .children(self.render_token_usage(cx))
                             .children(self.profile_selector.clone())
                             .children(self.mode_selector().cloned())
+                            .children(self.render_reasoning_effort_selector(cx))
                             .children(self.model_selector.clone())
                             .child(self.render_send_button(cx)),
                     ),
@@ -4444,6 +4446,58 @@ impl AcpThreadView {
         self.as_native_thread(cx)
             .and_then(|thread| thread.read(cx).model())
             .is_some_and(|model| model.provider_id() == language_model::ZED_CLOUD_PROVIDER_ID)
+    }
+
+    fn render_reasoning_effort_selector(&self, cx: &mut Context<Self>) -> Option<AnyElement> {
+        // Check if current model is gpt-oss from LM Studio
+        let thread = self.as_native_thread(cx)?;
+        let model = thread.read(cx).model()?;
+        
+        // Check if it's LM Studio provider and gpt-oss model
+        let is_gpt_oss = model.provider_id().0 == "lmstudio" 
+            && responses::is_gpt_oss_model(&model.id().0);
+        
+        if !is_gpt_oss {
+            return None;
+        }
+        
+        let current_effort = thread.read(cx).reasoning_effort.clone().unwrap_or_else(|| "medium".to_string());
+        let effort_display = match current_effort.to_lowercase().as_str() {
+            "low" => "Low",
+            "high" => "High",
+            _ => "Medium",
+        };
+        
+        let thread_clone = thread.clone();
+        Some(
+            ButtonLike::new("reasoning-effort")
+                .selected_style(ButtonStyle::Tinted(TintColor::Accent))
+                .child(
+                    h_flex()
+                        .gap_0p5()
+                        .child(
+                            Label::new(format!("Reasoning: {}", effort_display))
+                                .size(LabelSize::Small)
+                                .color(Color::Muted)
+                        )
+                        .child(Icon::new(IconName::ChevronDown).size(IconSize::XSmall).color(Color::Muted)),
+                )
+                .tooltip(move |window, cx| {
+                    Tooltip::text("Set reasoning effort level (Low/Medium/High)")(window, cx)
+                })
+                .on_click(cx.listener(move |_this, _event, _window, cx| {
+                    let current = thread_clone.read(cx).reasoning_effort.clone().unwrap_or_else(|| "medium".to_string());
+                    let next = match current.to_lowercase().as_str() {
+                        "low" => "medium",
+                        "medium" => "high",
+                        _ => "low",
+                    };
+                    thread_clone.update(cx, |thread, _cx| {
+                        thread.reasoning_effort = Some(next.to_string());
+                    });
+                }))
+                .into_any_element()
+        )
     }
 
     fn render_token_usage(&self, cx: &mut Context<Self>) -> Option<Div> {

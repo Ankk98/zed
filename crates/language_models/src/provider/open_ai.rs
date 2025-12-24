@@ -881,6 +881,8 @@ mod tests {
             stop: vec![],
             temperature: None,
             thinking_allowed: true,
+            reasoning_effort: None,
+            previous_response_id: None,
         };
 
         // Validate that all models are supported by tiktoken-rs

@@ -263,6 +263,8 @@ impl TerminalInlineAssistant {
             request_message.content.push(prompt.into());
 
             LanguageModelRequest {
+                reasoning_effort: None,
+                previous_response_id: None,
                 thread_id: None,
                 prompt_id: None,
                 mode: None,

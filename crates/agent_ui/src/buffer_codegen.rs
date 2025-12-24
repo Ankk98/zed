@@ -547,6 +547,8 @@ impl CodegenAlternative {
                 temperature,
                 messages,
                 thinking_allowed: false,
+                reasoning_effort: None,
+                previous_response_id: None,
             }
         }))
     }
@@ -626,6 +628,8 @@ impl CodegenAlternative {
                 temperature,
                 messages: vec![request_message],
                 thinking_allowed: false,
+                reasoning_effort: None,
+                previous_response_id: None,
             }
         }))
     }
@@ -1218,7 +1222,7 @@ impl CodegenAlternative {
             loop {
                 if let Some(first_event) = completion_events.next().await {
                     match first_event {
-                        Ok(LanguageModelCompletionEvent::StartMessage { message_id: id }) => {
+                        Ok(LanguageModelCompletionEvent::StartMessage { message_id: id, .. }) => {
                             message_id = Some(id);
                         }
                         Ok(LanguageModelCompletionEvent::ToolUse(tool_use)) => {

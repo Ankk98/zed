@@ -100,6 +100,8 @@ pub enum LanguageModelCompletionEvent {
     },
     StartMessage {
         message_id: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        response_id: Option<String>,
     },
     ReasoningDetails(serde_json::Value),
     UsageUpdate(TokenUsage),
@@ -664,7 +666,7 @@ pub trait LanguageModel: Send + Sync {
 
             if let Some(first_event) = events.next().await {
                 match first_event {
-                    Ok(LanguageModelCompletionEvent::StartMessage { message_id: id }) => {
+                    Ok(LanguageModelCompletionEvent::StartMessage { message_id: id, .. }) => {
                         message_id = Some(id);
                     }
                     Ok(LanguageModelCompletionEvent::Text(text)) => {

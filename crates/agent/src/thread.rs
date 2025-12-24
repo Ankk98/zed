@@ -622,6 +622,10 @@ pub struct Thread {
     pub(crate) action_log: Entity<ActionLog>,
     /// Tracks the last time files were read by the agent, to detect external modifications
     pub(crate) file_read_times: HashMap<PathBuf, fs::MTime>,
+    /// For /v1/responses endpoint: stores the last response ID for K-V cache
+    pub(crate) previous_response_id: Option<String>,
+    /// Reasoning effort level for models that support it (e.g., gpt-oss)
+    pub reasoning_effort: Option<String>,
 }
 
 impl Thread {
@@ -678,6 +682,8 @@ impl Thread {
             project,
             action_log,
             file_read_times: HashMap::default(),
+            previous_response_id: None,
+            reasoning_effort: None,
         }
     }
 
@@ -866,6 +872,8 @@ impl Thread {
             prompt_capabilities_tx,
             prompt_capabilities_rx,
             file_read_times: HashMap::default(),
+            previous_response_id: None,
+            reasoning_effort: None,
         }
     }
 
@@ -1457,9 +1465,13 @@ impl Thread {
         use LanguageModelCompletionEvent::*;
 
         match event {
-            StartMessage { .. } => {
+            StartMessage { response_id, .. } => {
                 self.flush_pending_message(cx);
                 self.pending_message = Some(AgentMessage::default());
+                // Store response_id for K-V cache (for /v1/responses endpoint)
+                if let Some(id) = response_id {
+                    self.previous_response_id = Some(id);
+                }
             }
             Text(new_text) => self.handle_text_event(new_text, event_stream, cx),
             Thinking { text, signature } => {
@@ -1967,6 +1979,8 @@ impl Thread {
             stop: Vec::new(),
             temperature: AgentSettings::temperature_for_model(model, cx),
             thinking_allowed: true,
+            reasoning_effort: self.reasoning_effort.clone(),
+            previous_response_id: self.previous_response_id.clone(),
         };
 
         log::debug!("Completion request built successfully");

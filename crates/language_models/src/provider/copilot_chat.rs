@@ -583,6 +583,7 @@ impl CopilotResponsesEventMapper {
                 copilot::copilot_responses::ResponseOutputItem::Message { id, .. } => {
                     vec![Ok(LanguageModelCompletionEvent::StartMessage {
                         message_id: id,
+                        response_id: None,
                     })]
                 }
                 _ => Vec::new(),
@@ -931,6 +932,8 @@ fn into_copilot_responses(
         stop: _,
         temperature,
         thinking_allowed: _,
+        reasoning_effort: _,
+        previous_response_id: _,
     } = request;
 
     let mut input_items: Vec<responses::ResponseInputItem> = Vec::new();
@@ -1164,7 +1167,7 @@ mod tests {
         let mapped = map_events(events);
         assert!(matches!(
             mapped[0],
-            LanguageModelCompletionEvent::StartMessage { ref message_id } if message_id == "msg_1"
+            LanguageModelCompletionEvent::StartMessage { ref message_id, .. } if message_id == "msg_1"
         ));
         assert!(matches!(
             mapped[1],

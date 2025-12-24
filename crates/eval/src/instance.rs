@@ -560,6 +560,8 @@ impl ExampleInstance {
                 tool_choice: None,
                 stop: Vec::new(),
                 thinking_allowed: true,
+                reasoning_effort: None,
+                previous_response_id: None,
             };
 
             let model = model.clone();

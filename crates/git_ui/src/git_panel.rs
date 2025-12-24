@@ -2715,6 +2715,8 @@ impl GitPanel {
                     stop: Vec::new(),
                     temperature,
                     thinking_allowed: false,
+                    reasoning_effort: None,
+                    previous_response_id: None,
                 };
 
                 let stream = model.stream_completion_text(request, cx);

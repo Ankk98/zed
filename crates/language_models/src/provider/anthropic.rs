@@ -933,6 +933,7 @@ impl AnthropicEventMapper {
                     ))),
                     Ok(LanguageModelCompletionEvent::StartMessage {
                         message_id: message.id,
+                        response_id: None,
                     }),
                 ]
             }
@@ -1171,6 +1172,8 @@ mod tests {
             tools: vec![],
             tool_choice: None,
             thinking_allowed: true,
+            reasoning_effort: None,
+            previous_response_id: None,
         };
 
         let anthropic_request = into_anthropic(

@@ -908,6 +908,8 @@ mod tests {
             mode: None,
             stop: vec![],
             thinking_allowed: true,
+            reasoning_effort: None,
+            previous_response_id: None,
         };
 
         let mistral_request = into_mistral(request, mistral::Model::MistralSmallLatest, None);
@@ -942,6 +944,8 @@ mod tests {
             mode: None,
             stop: vec![],
             thinking_allowed: true,
+            reasoning_effort: None,
+            previous_response_id: None,
         };
 
         let mistral_request = into_mistral(request, mistral::Model::Pixtral12BLatest, None);
