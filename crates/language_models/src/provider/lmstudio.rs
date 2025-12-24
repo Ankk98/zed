@@ -2,17 +2,19 @@ use anyhow::{Result, anyhow};
 use collections::HashMap;
 use futures::Stream;
 use futures::{FutureExt, StreamExt, future::BoxFuture, stream::BoxStream};
-use gpui::{AnyView, App, AsyncApp, Context, Entity, Subscription, Task};
+use gpui::{AnyView, App, AsyncApp, Context, Entity, ReadGlobal, Subscription, Task};
 use http_client::HttpClient;
 use language_model::{
     AuthenticateError, LanguageModelCompletionError, LanguageModelCompletionEvent,
-    LanguageModelToolChoice, LanguageModelToolResultContent, LanguageModelToolUse, MessageContent,
-    StopReason, TokenUsage,
+    LanguageModelToolChoice, LanguageModelToolResultContent,
+    LanguageModelToolUse, MessageContent, ReasoningLevel, Role, StopReason, TokenUsage,
+    HarmonyConfig, HarmonyRequestTransformer, HarmonyResponseParser,
+    should_use_harmony,
 };
 use language_model::{
     IconOrSvg, LanguageModel, LanguageModelId, LanguageModelName, LanguageModelProvider,
     LanguageModelProviderId, LanguageModelProviderName, LanguageModelProviderState,
-    LanguageModelRequest, RateLimiter, Role,
+    LanguageModelRequest, RateLimiter,
 };
 use lmstudio::{ModelType, get_models};
 pub use settings::LmStudioAvailableModel as AvailableModel;
@@ -20,7 +22,7 @@ use settings::{Settings, SettingsStore};
 use std::pin::Pin;
 use std::str::FromStr;
 use std::{collections::BTreeMap, sync::Arc};
-use ui::{ButtonLike, Indicator, List, ListBulletItem, prelude::*};
+use ui::{ButtonLike, ContextMenu, DropdownMenu, Indicator, List, ListBulletItem, prelude::*};
 use util::ResultExt;
 
 use crate::AllLanguageModelSettings;
@@ -36,6 +38,7 @@ const PROVIDER_NAME: LanguageModelProviderName = LanguageModelProviderName::new(
 pub struct LmStudioSettings {
     pub api_url: String,
     pub available_models: Vec<AvailableModel>,
+    pub reasoning_level: ReasoningLevel,
 }
 
 pub struct LmStudioLanguageModelProvider {
@@ -367,7 +370,7 @@ impl LmStudioLanguageModel {
         }
     }
 
-    fn stream_completion(
+    fn perform_stream_completion(
         &self,
         request: lmstudio::ChatCompletionRequest,
         cx: &AsyncApp,
@@ -462,13 +465,110 @@ impl LanguageModel for LmStudioLanguageModel {
             LanguageModelCompletionError,
         >,
     > {
-        let request = self.to_lmstudio_request(request);
-        let completions = self.stream_completion(request, cx);
+        // Check if we should use Harmony format
+        let harmony_config = HarmonyConfig::default();
+        let should_use_harmony = should_use_harmony(&self.model.name, &harmony_config);
+
+        if should_use_harmony {
+            self.stream_completion_with_harmony(request, cx)
+        } else {
+            let lmstudio_request = self.to_lmstudio_request(request);
+            let completions = self.perform_stream_completion(lmstudio_request, cx);
+            async move {
+                let mapper = LmStudioEventMapper::new();
+                Ok(mapper.map_stream(completions.await?).boxed())
+            }
+            .boxed()
+        }
+    }
+}
+
+impl LmStudioLanguageModel {
+    fn stream_completion_with_harmony(
+        &self,
+        request: LanguageModelRequest,
+        cx: &AsyncApp,
+    ) -> BoxFuture<
+        'static,
+        Result<
+            BoxStream<'static, Result<LanguageModelCompletionEvent, LanguageModelCompletionError>>,
+            LanguageModelCompletionError,
+        >,
+    > {
+        // Get reasoning level from settings
+        let reasoning_level = cx.update(|cx| {
+            crate::AllLanguageModelSettings::get_global(cx).lmstudio.reasoning_level.clone()
+        }).unwrap_or_default();
+
+        // Create Harmony config with the reasoning level from settings
+        let harmony_config = HarmonyConfig {
+            reasoning_level,
+            ..Default::default()
+        };
+
+        // Create Harmony-formatted request using the new transformer
+        let harmony_result = (|| -> Result<lmstudio::TextCompletionRequest, LanguageModelCompletionError> {
+            let transformer = HarmonyRequestTransformer::new()
+                .map_err(|e| LanguageModelCompletionError::Other(e))?;
+
+            let harmony_text = transformer.transform(&request, &harmony_config)
+                .map_err(|e| LanguageModelCompletionError::Other(e))?;
+
+            log::debug!("Harmony formatted request (first 500 chars): {}", 
+                if harmony_text.len() > 500 { &harmony_text[..500] } else { &harmony_text });
+
+            // Use raw text completion API to bypass chat template
+            // This sends our pre-formatted Harmony prompt directly to the model
+            let text_request = lmstudio::TextCompletionRequest {
+                model: self.model.name.clone(),
+                prompt: harmony_text,
+                stream: true,
+                max_tokens: Some(-1),
+                stop: Some(request.stop),
+                temperature: request.temperature,
+            };
+
+            Ok(text_request)
+        })();
+
+        let text_request = match harmony_result {
+            Ok(req) => req,
+            Err(e) => return async move { Err(e) }.boxed(),
+        };
+        
+        let completions = self.perform_stream_text_completion(text_request, cx);
+
         async move {
-            let mapper = LmStudioEventMapper::new();
-            Ok(mapper.map_stream(completions.await?).boxed())
+            let completions = completions.await?;
+            let mapper = LmStudioHarmonyEventMapper::new();
+            Ok(mapper.map_stream(completions).boxed())
         }
         .boxed()
+    }
+
+    fn perform_stream_text_completion(
+        &self,
+        request: lmstudio::TextCompletionRequest,
+        cx: &AsyncApp,
+    ) -> BoxFuture<
+        'static,
+        Result<futures::stream::BoxStream<'static, Result<lmstudio::TextCompletionStreamEvent>>>,
+    > {
+        let http_client = self.http_client.clone();
+        let Ok(api_url) = cx.update(|cx| {
+            let settings = &AllLanguageModelSettings::get_global(cx).lmstudio;
+            settings.api_url.clone()
+        }) else {
+            return futures::future::ready(Err(anyhow!("App state dropped"))).boxed();
+        };
+
+        let future = self.request_limiter.stream(async move {
+            let request = lmstudio::stream_text_completion(http_client.as_ref(), &api_url, request);
+            let response = request.await?;
+            Ok(response)
+        });
+
+        async move { Ok(future.await?.boxed()) }.boxed()
     }
 }
 
@@ -507,10 +607,13 @@ impl LmStudioEventMapper {
         };
 
         let mut events = Vec::new();
+        
+        // Handle text content
         if let Some(content) = choice.delta.content {
             events.push(Ok(LanguageModelCompletionEvent::Text(content)));
         }
 
+        // Handle reasoning content
         if let Some(reasoning_content) = choice.delta.reasoning_content {
             events.push(Ok(LanguageModelCompletionEvent::Thinking {
                 text: reasoning_content,
@@ -518,6 +621,7 @@ impl LmStudioEventMapper {
             }));
         }
 
+        // Handle OpenAI-style tool_calls
         if let Some(tool_calls) = choice.delta.tool_calls {
             for tool_call in tool_calls {
                 let entry = self.tool_calls_by_index.entry(tool_call.index).or_default();
@@ -528,11 +632,6 @@ impl LmStudioEventMapper {
 
                 if let Some(function) = tool_call.function {
                     if let Some(name) = function.name {
-                        // At the time of writing this code LM Studio (0.3.15) is incompatible with the OpenAI API:
-                        // 1. It sends function name in the first chunk
-                        // 2. It sends empty string in the function name field in all subsequent chunks for arguments
-                        // According to https://platform.openai.com/docs/guides/function-calling?api-mode=responses#streaming
-                        // function name field should be sent only inside the first chunk.
                         if !name.is_empty() {
                             entry.name = name;
                         }
@@ -591,6 +690,7 @@ impl LmStudioEventMapper {
 
         events
     }
+
 }
 
 #[derive(Default)]
@@ -598,6 +698,118 @@ struct RawToolCall {
     id: String,
     name: String,
     arguments: String,
+}
+
+/// Event mapper for Harmony-formatted text completion responses
+struct LmStudioHarmonyEventMapper {
+    harmony_parser: Option<HarmonyResponseParser>,
+    buffer: String,
+}
+
+impl LmStudioHarmonyEventMapper {
+    fn new() -> Self {
+        let harmony_parser = HarmonyResponseParser::new()
+            .map_err(|e| {
+                log::error!("Failed to create Harmony response parser: {}", e);
+                e
+            })
+            .ok();
+        
+        Self {
+            harmony_parser,
+            buffer: String::new(),
+        }
+    }
+
+    pub fn map_stream(
+        mut self,
+        events: Pin<Box<dyn Send + Stream<Item = Result<lmstudio::TextCompletionStreamEvent>>>>,
+    ) -> impl Stream<Item = Result<LanguageModelCompletionEvent, LanguageModelCompletionError>>
+    {
+        events.flat_map(move |event| {
+            futures::stream::iter(match event {
+                Ok(event) => self.map_event(event),
+                Err(error) => vec![Err(LanguageModelCompletionError::from(error))],
+            })
+        })
+    }
+
+    fn map_event(
+        &mut self,
+        event: lmstudio::TextCompletionStreamEvent,
+    ) -> Vec<Result<LanguageModelCompletionEvent, LanguageModelCompletionError>> {
+        let Some(choice) = event.choices.into_iter().next() else {
+            return vec![Err(LanguageModelCompletionError::from(anyhow!(
+                "Response contained no choices"
+            )))];
+        };
+
+        // Accumulate text
+        if !choice.text.is_empty() {
+            self.buffer.push_str(&choice.text);
+            if let Some(ref mut parser) = self.harmony_parser {
+                parser.push(&choice.text);
+            }
+        }
+
+        let mut events = Vec::new();
+
+        // Check for finish
+        match choice.finish_reason.as_deref() {
+            Some("stop") | Some("length") => {
+                // Parse the accumulated Harmony response
+                if let Some(ref parser) = self.harmony_parser {
+                    log::debug!("Parsing Harmony text completion response (buffer: {} chars)", self.buffer.len());
+                    match parser.parse() {
+                        Ok(parse_result) => {
+                            log::info!("Harmony parsing successful: {} events, has_tool_calls: {}", 
+                                parse_result.events.len(), parse_result.has_tool_calls);
+                            events.extend(parse_result.events.into_iter().map(Ok));
+
+                            if parse_result.has_tool_calls {
+                                events.push(Ok(LanguageModelCompletionEvent::Stop(StopReason::ToolUse)));
+                            } else {
+                                events.push(Ok(LanguageModelCompletionEvent::Stop(StopReason::EndTurn)));
+                            }
+                        }
+                        Err(e) => {
+                            log::error!("Failed to parse Harmony response: {}. Returning raw text.", e);
+                            // Fall back to raw text
+                            events.push(Ok(LanguageModelCompletionEvent::Text(
+                                std::mem::take(&mut self.buffer),
+                            )));
+                            events.push(Ok(LanguageModelCompletionEvent::Stop(StopReason::EndTurn)));
+                        }
+                    }
+                } else {
+                    log::warn!("Harmony parser not available");
+                    events.push(Ok(LanguageModelCompletionEvent::Text(
+                        std::mem::take(&mut self.buffer),
+                    )));
+                    events.push(Ok(LanguageModelCompletionEvent::Stop(StopReason::EndTurn)));
+                }
+            }
+            Some(stop_reason) => {
+                log::error!("Unexpected LMStudio text completion stop_reason: {stop_reason:?}");
+                events.push(Ok(LanguageModelCompletionEvent::Stop(StopReason::EndTurn)));
+            }
+            None => {
+                // Still streaming
+            }
+        }
+
+        // Handle usage if present
+        if let Some(usage) = event.usage {
+            events.push(Ok(LanguageModelCompletionEvent::UsageUpdate(TokenUsage {
+                input_tokens: usage.prompt_tokens,
+                output_tokens: usage.completion_tokens,
+                cache_creation_input_tokens: 0,
+                cache_read_input_tokens: 0,
+            })));
+        }
+
+        events
+    }
 }
 
 fn add_message_content_part(
@@ -669,10 +881,20 @@ impl ConfigurationView {
             .update(cx, |state, cx| state.fetch_models(cx))
             .detach_and_log_err(cx);
     }
+
+    fn set_reasoning_level(level: ReasoningLevel, cx: &mut App) {
+        SettingsStore::global(cx).update_settings_file(<dyn fs::Fs>::global(cx), move |settings, _| {
+            if let Some(lm) = settings.language_models.as_mut() {
+                if let Some(lmstudio) = lm.lmstudio.as_mut() {
+                    lmstudio.reasoning_level = Some(level);
+                }
+            }
+        });
+    }
 }
 
 impl Render for ConfigurationView {
-    fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+    fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let is_authenticated = self.state.read(cx).is_authenticated();
 
         let lmstudio_intro = "Run local LLMs like Llama, Phi, and Qwen.";
@@ -694,6 +916,36 @@ impl Render for ConfigurationView {
                                     .child(Label::new("lms get qwen2.5-coder-7b").inline_code(cx)),
                             ),
                     ),
+                )
+                .child(
+                    h_flex()
+                        .gap_4()
+                        .child(Label::new("Reasoning Effort"))
+                        .child({
+                            let reasoning_level = AllLanguageModelSettings::get_global(cx)
+                                .lmstudio
+                                .reasoning_level
+                                .clone();
+                            DropdownMenu::new(
+                                "reasoning-level",
+                                match reasoning_level {
+                                    ReasoningLevel::Low => "Low",
+                                    ReasoningLevel::Medium => "Medium",
+                                    ReasoningLevel::High => "High",
+                                },
+                                ContextMenu::build(window, cx, move |menu, _, _| {
+                                    menu.entry("Low", None, |_, cx| {
+                                        Self::set_reasoning_level(ReasoningLevel::Low, cx)
+                                    })
+                                    .entry("Medium", None, |_, cx| {
+                                        Self::set_reasoning_level(ReasoningLevel::Medium, cx)
+                                    })
+                                    .entry("High", None, |_, cx| {
+                                        Self::set_reasoning_level(ReasoningLevel::High, cx)
+                                    })
+                                }),
+                            )
+                        }),
                 )
                 .child(
                     h_flex()
@@ -774,5 +1026,32 @@ impl Render for ConfigurationView {
                 )
                 .into_any()
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use language_model::{should_use_harmony, HarmonyConfig};
+
+    #[test]
+    fn test_harmony_model_detection() {
+        let config = HarmonyConfig::default();
+
+        // Test that gpt-oss models should use harmony
+        assert!(should_use_harmony("gpt-oss-20b", &config));
+        assert!(should_use_harmony("openai/gpt-oss-120b", &config));
+        assert!(should_use_harmony("microsoft/gpt-oss-40b", &config));
+        assert!(should_use_harmony("gpt-oss", &config));
+
+        // Test that other models should not use harmony
+        assert!(!should_use_harmony("llama-3", &config));
+        assert!(!should_use_harmony("claude-3", &config));
+        assert!(!should_use_harmony("mistral-7b", &config));
+        assert!(!should_use_harmony("gpt-4", &config));
+        assert!(!should_use_harmony("", &config));
+
+        // Test case insensitive
+        assert!(should_use_harmony("GPT-OSS-20B", &config));
+        assert!(should_use_harmony("gpt-Oss-20b", &config));
     }
 }

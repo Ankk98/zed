@@ -1,4 +1,5 @@
 mod api_key;
+mod harmony_adapter;
 mod model;
 mod rate_limiter;
 mod registry;
@@ -39,6 +40,12 @@ pub use crate::request::*;
 pub use crate::role::*;
 pub use crate::telemetry::*;
 pub use crate::tool_schema::LanguageModelToolSchemaFormat;
+pub use crate::harmony_adapter::{
+    HarmonyConfig, HarmonyDetectionMode, HarmonyRequestTransformer, HarmonyResponseParser,
+    HarmonyParseResult, should_use_harmony,
+};
+// Re-export ReasoningLevel from settings
+pub use settings::ReasoningLevel;
 pub use zed_env_vars::{EnvVar, env_var};
 
 pub const ANTHROPIC_PROVIDER_ID: LanguageModelProviderId =

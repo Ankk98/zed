@@ -154,6 +154,7 @@ impl ModelInput {
             images,
             parallel_tool_calls,
             prompt_cache_key,
+            harmony_format: _,
         } = ModelCapabilities::default();
 
         Self {
@@ -203,6 +204,7 @@ impl ModelInput {
                 images: self.capabilities.supports_images.selected(),
                 parallel_tool_calls: self.capabilities.supports_parallel_tool_calls.selected(),
                 prompt_cache_key: self.capabilities.supports_prompt_cache_key.selected(),
+                harmony_format: false,
             },
         })
     }

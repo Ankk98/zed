@@ -431,6 +431,95 @@ pub async fn stream_chat_completion(
     }
 }
 
+/// Request for raw text completion (bypasses chat template)
+#[derive(Serialize, Debug)]
+pub struct TextCompletionRequest {
+    pub model: String,
+    pub prompt: String,
+    pub stream: bool,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub max_tokens: Option<i32>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub stop: Option<Vec<String>>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub temperature: Option<f32>,
+}
+
+/// Response event for text completion streaming
+#[derive(Serialize, Deserialize, Debug)]
+pub struct TextCompletionStreamEvent {
+    pub id: Option<String>,
+    pub object: String,
+    pub created: Option<u32>,
+    pub model: String,
+    pub choices: Vec<TextCompletionChoice>,
+    pub usage: Option<Usage>,
+}
+
+#[derive(Serialize, Deserialize, Debug)]
+pub struct TextCompletionChoice {
+    pub index: u32,
+    pub text: String,
+    pub finish_reason: Option<String>,
+}
+
+#[derive(Serialize, Deserialize, Debug)]
+#[serde(untagged)]
+pub enum TextCompletionStreamResult {
+    Ok(TextCompletionStreamEvent),
+    Err { error: LmStudioError },
+}
+
+/// Stream raw text completion - bypasses chat template, sends prompt directly
+/// Use this for pre-formatted Harmony prompts
+pub async fn stream_text_completion(
+    client: &dyn HttpClient,
+    api_url: &str,
+    request: TextCompletionRequest,
+) -> Result<BoxStream<'static, Result<TextCompletionStreamEvent>>> {
+    let uri = format!("{api_url}/completions");
+    let request_builder = http::Request::builder()
+        .method(Method::POST)
+        .uri(uri)
+        .header("Content-Type", "application/json");
+
+    let request = request_builder.body(AsyncBody::from(serde_json::to_string(&request)?))?;
+    let mut response = client.send(request).await?;
+    if response.status().is_success() {
+        let reader = BufReader::new(response.into_body());
+        Ok(reader
+            .lines()
+            .filter_map(|line| async move {
+                match line {
+                    Ok(line) => {
+                        let line = line.strip_prefix("data: ")?;
+                        if line == "[DONE]" {
+                            None
+                        } else {
+                            match serde_json::from_str(line) {
+                                Ok(TextCompletionStreamResult::Ok(response)) => Some(Ok(response)),
+                                Ok(TextCompletionStreamResult::Err { error, .. }) => {
+                                    Some(Err(anyhow!(error.message)))
+                                }
+                                Err(error) => Some(Err(anyhow!(error))),
+                            }
+                        }
+                    }
+                    Err(error) => Some(Err(anyhow!(error))),
+                }
+            })
+            .boxed())
+    } else {
+        let mut body = String::new();
+        response.body_mut().read_to_string(&mut body).await?;
+        anyhow::bail!(
+            "Failed to connect to LM Studio completions API: {} {}",
+            response.status(),
+            body,
+        );
+    }
+}
+
 pub async fn get_models(
     client: &dyn HttpClient,
     api_url: &str,

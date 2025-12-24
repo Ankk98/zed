@@ -32,6 +32,7 @@ image.workspace = true
 log.workspace = true
 open_ai = { workspace = true, features = ["schemars"] }
 open_router.workspace = true
+openai-harmony.workspace = true
 parking_lot.workspace = true
 proto.workspace = true
 schemars.workspace = true

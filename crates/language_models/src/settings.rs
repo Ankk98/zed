@@ -71,6 +71,7 @@ impl settings::Settings for AllLanguageModelSettings {
             lmstudio: LmStudioSettings {
                 api_url: lmstudio.api_url.unwrap(),
                 available_models: lmstudio.available_models.unwrap_or_default(),
+                reasoning_level: lmstudio.reasoning_level.unwrap_or_default(),
             },
             mistral: MistralSettings {
                 api_url: mistral.api_url.unwrap(),

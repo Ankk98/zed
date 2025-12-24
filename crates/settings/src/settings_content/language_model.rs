@@ -3,6 +3,15 @@ use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
 use settings_macros::{MergeFrom, with_fallible_options};
 
+/// Reasoning level for controlling model thinking effort
+#[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Default, JsonSchema, MergeFrom)]
+pub enum ReasoningLevel {
+    #[default]
+    Medium,
+    Low,
+    High,
+}
+
 use std::sync::Arc;
 
 #[with_fallible_options]
@@ -144,6 +153,7 @@ impl Default for KeepAlive {
 pub struct LmStudioSettingsContent {
     pub api_url: Option<String>,
     pub available_models: Option<Vec<LmStudioAvailableModel>>,
+    pub reasoning_level: Option<ReasoningLevel>,
 }
 
 #[with_fallible_options]
@@ -245,6 +255,7 @@ pub struct OpenAiCompatibleModelCapabilities {
     pub images: bool,
     pub parallel_tool_calls: bool,
     pub prompt_cache_key: bool,
+    pub harmony_format: bool,
 }
 
 impl Default for OpenAiCompatibleModelCapabilities {
@@ -254,6 +265,7 @@ impl Default for OpenAiCompatibleModelCapabilities {
             images: false,
             parallel_tool_calls: false,
             prompt_cache_key: false,
+            harmony_format: false,
         }
     }
 }

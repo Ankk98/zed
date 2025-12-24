@@ -1313,18 +1313,29 @@ impl Thread {
 
             log::debug!("Calling model.stream_completion, attempt {}", attempt);
 
+            log::debug!("Starting model completion with intent: {:?}", intent);
             let (mut events, mut error) = match model.stream_completion(request, cx).await {
                 Ok(events) => (events, None),
                 Err(err) => (stream::empty().boxed(), Some(err)),
             };
             let mut tool_results = FuturesUnordered::new();
+            let mut tool_call_detected = false;
             while let Some(event) = events.next().await {
-                log::trace!("Received completion event: {:?}", event);
+                log::debug!("Received completion event: {:?}", event);
                 match event {
                     Ok(event) => {
-                        tool_results.extend(this.update(cx, |this, cx| {
+                        let tool_result = this.update(cx, |this, cx| {
                             this.handle_completion_event(event, event_stream, cx)
-                        })??);
+                        })??;
+                        if tool_result.is_some() {
+                            tool_call_detected = true;
+                        }
+                        tool_results.extend(tool_result);
+                        // Break the streaming loop if a tool call was detected
+                        // This prevents the model from generating more content after tool calls
+                        if tool_call_detected {
+                            break;
+                        }
                     }
                     Err(err) => {
                         error = Some(err);
