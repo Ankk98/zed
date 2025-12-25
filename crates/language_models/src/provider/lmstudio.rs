@@ -851,9 +851,9 @@ impl LmStudioEventMapper {
 struct LmStudioResponseEventMapper {
     response_id: Option<String>,
     tool_calls_by_id: HashMap<String, RawToolCall>,
-    current_text: String,
     current_item_id: Option<String>,
     pending_stop_reason: Option<StopReason>,
+    emitted_reasoning_ids: std::collections::HashSet<String>,
 }
 
 impl LmStudioResponseEventMapper {
@@ -861,9 +861,9 @@ impl LmStudioResponseEventMapper {
         Self {
             response_id: None,
             tool_calls_by_id: HashMap::default(),
-            current_text: String::new(),
             current_item_id: None,
             pending_stop_reason: None,
+            emitted_reasoning_ids: std::collections::HashSet::default(),
         }
     }
 
@@ -908,15 +908,12 @@ impl LmStudioResponseEventMapper {
             } => {
                 // Track which item we're currently streaming
                 if self.current_item_id.as_ref() != Some(&item_id) {
-                    // New item started, flush previous text if any
-                    if !self.current_text.is_empty() {
-                        events.push(Ok(LanguageModelCompletionEvent::Text(
-                            std::mem::take(&mut self.current_text),
-                        )));
-                    }
                     self.current_item_id = Some(item_id);
                 }
-                self.current_text.push_str(&delta);
+                // Emit text immediately for incremental processing (e.g., title generation)
+                if !delta.is_empty() {
+                    events.push(Ok(LanguageModelCompletionEvent::Text(delta)));
+                }
             }
             responses::StreamEvent::OutputItemAdded { item, .. } => {
                 match item {
@@ -943,30 +940,18 @@ impl LmStudioResponseEventMapper {
                         );
                     }
                     responses::ResponseOutputItem::Reasoning {
-                        summary,
-                        encrypted_content: _,
+                        id: _id,
+                        summary: _summary,
+                        encrypted_content: _encrypted_content,
                         ..
                     } => {
-                        // Handle reasoning content
-                        if let Some(summary) = summary {
-                            for item in summary {
-                                events.push(Ok(LanguageModelCompletionEvent::Thinking {
-                                    text: item.text,
-                                    signature: None,
-                                }));
-                            }
-                        }
+                        // Don't emit reasoning from OutputItemAdded - wait for OutputItemDone
+                        // which will have more complete data. This prevents emitting partial reasoning content.
                     }
                 }
             }
             responses::StreamEvent::OutputItemDone { item, .. } => {
-                // Flush accumulated text if any
-                if !self.current_text.is_empty() {
-                    events.push(Ok(LanguageModelCompletionEvent::Text(
-                        std::mem::take(&mut self.current_text),
-                    )));
-                    self.current_item_id = None;
-                }
+                self.current_item_id = None;
 
                 match item {
                     responses::ResponseOutputItem::Message { .. } => {
@@ -1005,18 +990,40 @@ impl LmStudioResponseEventMapper {
                         self.pending_stop_reason = Some(StopReason::ToolUse);
                         events.push(Ok(LanguageModelCompletionEvent::Stop(StopReason::ToolUse)));
                     }
-                    responses::ResponseOutputItem::Reasoning { .. } => {
-                        // Reasoning completed
+                    responses::ResponseOutputItem::Reasoning {
+                        id,
+                        summary,
+                        encrypted_content,
+                        ..
+                    } => {
+                        // Only emit reasoning content once per reasoning item ID to avoid duplication
+                        // Prefer data from OutputItemDone as it may be more complete
+                        // Only mark as emitted if we actually have content to emit
+                        let has_summary = summary.as_ref().map_or(false, |s| !s.is_empty());
+                        let has_encrypted = encrypted_content.is_some();
+                        
+                        if !self.emitted_reasoning_ids.contains(&id) && (has_summary || has_encrypted) {
+                            self.emitted_reasoning_ids.insert(id.clone());
+                            // Handle reasoning content when item is done (may have more complete data)
+                            if let Some(summary) = summary {
+                                for item in summary {
+                                    events.push(Ok(LanguageModelCompletionEvent::Thinking {
+                                        text: item.text,
+                                        signature: None,
+                                    }));
+                                }
+                            }
+                            // Handle encrypted reasoning content as redacted thinking
+                            if let Some(encrypted) = encrypted_content {
+                                events.push(Ok(LanguageModelCompletionEvent::RedactedThinking {
+                                    data: encrypted,
+                                }));
+                            }
+                        }
                     }
                 }
             }
             responses::StreamEvent::Completed { response } => {
-                // Flush any remaining text
-                if !self.current_text.is_empty() {
-                    events.push(Ok(LanguageModelCompletionEvent::Text(
-                        std::mem::take(&mut self.current_text),
-                    )));
-                }
 
                 // Handle final usage
                 if let Some(usage) = response.usage {
@@ -1034,12 +1041,6 @@ impl LmStudioResponseEventMapper {
                 }
             }
             responses::StreamEvent::Incomplete { response } => {
-                // Flush any remaining text
-                if !self.current_text.is_empty() {
-                    events.push(Ok(LanguageModelCompletionEvent::Text(
-                        std::mem::take(&mut self.current_text),
-                    )));
-                }
 
                 log::warn!("LM Studio response incomplete: {:?}", response.incomplete_details);
                 if self.pending_stop_reason.is_none() {
@@ -1047,12 +1048,6 @@ impl LmStudioResponseEventMapper {
                 }
             }
             responses::StreamEvent::Failed { response } => {
-                // Flush any remaining text
-                if !self.current_text.is_empty() {
-                    events.push(Ok(LanguageModelCompletionEvent::Text(
-                        std::mem::take(&mut self.current_text),
-                    )));
-                }
 
                 let error_message = response
                     .error
@@ -1258,3 +1253,4 @@ impl Render for ConfigurationView {
         }
     }
 }
+

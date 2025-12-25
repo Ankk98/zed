@@ -28,6 +28,9 @@ impl ReqwestClient {
         reqwest::Client::builder()
             .use_rustls_tls()
             .connect_timeout(Duration::from_secs(10))
+            // Set a very long timeout (10 minutes) to support long-running streaming responses
+            // The default 30-second timeout was causing streaming to fail after ~30-40 seconds
+            .timeout(Duration::from_secs(600))
     }
 
     pub fn new() -> Self {
